@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { User } from '@/lib/users';
 import { Review, supabase } from '@/lib/supabase';
 import { formatMonth } from '@/lib/format';
+import ChatWidget from '@/components/ChatWidget';
 
 interface EmployeeViewProps {
   employee: User;
@@ -101,6 +102,17 @@ export default function EmployeeView({ employee }: EmployeeViewProps) {
       strongest,
       points,
     };
+  }, [reviews]);
+
+  const chatContext = useMemo(() => {
+    if (reviews.length === 0) return 'No monthly reviews on record yet.';
+    return reviews
+      .slice(0, 6)
+      .map(
+        (r) =>
+          `- ${r.review_month}: Output ${r.output_quality}/5, Attendance ${r.attendance}/5, Teamwork ${r.teamwork}/5 | "${r.comment}"`
+      )
+      .join('\n');
   }, [reviews]);
 
   async function handleDigest() {
@@ -395,6 +407,12 @@ export default function EmployeeView({ employee }: EmployeeViewProps) {
           </ol>
         )}
       </section>
+
+      <ChatWidget
+        role="employee"
+        userName={employee.name}
+        context={chatContext}
+      />
     </div>
   );
 }

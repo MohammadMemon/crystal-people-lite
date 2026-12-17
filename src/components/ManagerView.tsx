@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { EMPLOYEES, User } from '@/lib/users';
 import { isSupabaseConfigured, Review, supabase } from '@/lib/supabase';
 import { formatMonth, getAvatarTone, getInitials } from '@/lib/format';
+import ChatWidget from '@/components/ChatWidget';
 
 interface ManagerViewProps {
   manager: User;
@@ -49,8 +50,11 @@ export default function ManagerView({ manager }: ManagerViewProps) {
   const [overrideForm, setOverrideForm] = useState(false);
   const [status, setStatus] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [pulse, setPulse] = useState<TeamPulse | null>(null);
+  const [pulseOpen, setPulseOpen] = useState(false);
   const [pulseLoading, setPulseLoading] = useState(false);
   const [pulseError, setPulseError] = useState<string | null>(null);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [rosterFilter, setRosterFilter] = useState<'all' | 'pending' | 'flagged'>('all');
 
   const selectedEmployee = useMemo(
     () => EMPLOYEES.find((e) => e.id === employeeId) ?? EMPLOYEES[0],
@@ -105,13 +109,86 @@ export default function ManagerView({ manager }: ManagerViewProps) {
     return map;
   }, [reviews, month]);
 
+  const previousByEmployee = useMemo(() => {
+    const map = new Map<string, Review>();
+    for (const r of reviews) {
+      if (r.review_month < month && !map.has(r.employee_id)) {
+        map.set(r.employee_id, r);
+      }
+    }
+    return map;
+  }, [reviews, month]);
+
+  const dashboard = useMemo(() => {
+    const avgOf = (r: Review) => (r.output_quality + r.attendance + r.teamwork) / 3;
+    const currentList = Array.from(reviewedByEmployee.values());
+    const flaggedIds = new Set<string>();
+
+    let topPerformer: { name: string; avg: number } | null = null;
+    for (const r of currentList) {
+      const avg = avgOf(r);
+      const prev = previousByEmployee.get(r.employee_id);
+      const lowScore = r.output_quality <= 2 || r.attendance <= 2 || r.teamwork <= 2;
+      const bigDrop = prev ? avgOf(prev) - avg >= 0.5 : false;
+      if (lowScore || bigDrop) flaggedIds.add(r.employee_id);
+      if (!topPerformer || avg > topPerformer.avg) {
+        topPerformer = { name: r.employee_name, avg };
+      }
+    }
+
+    const teamAvg =
+      currentList.length > 0
+        ? currentList.reduce((sum, r) => sum + avgOf(r), 0) / currentList.length
+        : null;
+
+    const prevList = currentList
+      .map((r) => previousByEmployee.get(r.employee_id))
+      .filter((r): r is Review => Boolean(r));
+    const prevAvg =
+      prevList.length > 0
+        ? prevList.reduce((sum, r) => sum + avgOf(r), 0) / prevList.length
+        : null;
+    const teamDelta = teamAvg !== null && prevAvg !== null ? teamAvg - prevAvg : null;
+
+    const dimAvgs = DIMENSIONS.map(({ key, label }) => ({
+      key,
+      label,
+      avg:
+        currentList.length > 0
+          ? currentList.reduce((sum, r) => sum + r[key], 0) / currentList.length
+          : 0,
+    }));
+
+    return { flaggedIds, teamAvg, teamDelta, topPerformer, dimAvgs };
+  }, [reviewedByEmployee, previousByEmployee]);
+
   const filteredEmployees = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return EMPLOYEES;
-    return EMPLOYEES.filter(
-      (e) => e.name.toLowerCase().includes(q) || e.title.toLowerCase().includes(q)
-    );
-  }, [search]);
+    return EMPLOYEES.filter((e) => {
+      if (rosterFilter === 'pending' && reviewedByEmployee.has(e.id)) return false;
+      if (rosterFilter === 'flagged' && !dashboard.flaggedIds.has(e.id)) return false;
+      if (!q) return true;
+      return e.name.toLowerCase().includes(q) || e.title.toLowerCase().includes(q);
+    });
+  }, [search, rosterFilter, reviewedByEmployee, dashboard.flaggedIds]);
+
+  const chatContext = useMemo(() => {
+    const lines = EMPLOYEES.map((e) => {
+      const cur = reviewedByEmployee.get(e.id);
+      const prev = previousByEmployee.get(e.id);
+      if (!cur) {
+        return prev
+          ? `- ${e.name} (${e.title}): Pending this month (prev avg ${((prev.output_quality + prev.attendance + prev.teamwork) / 3).toFixed(1)})`
+          : `- ${e.name} (${e.title}): Pending this month`;
+      }
+      const avg = ((cur.output_quality + cur.attendance + cur.teamwork) / 3).toFixed(1);
+      const prevStr = prev
+        ? `, prev avg ${((prev.output_quality + prev.attendance + prev.teamwork) / 3).toFixed(1)}`
+        : '';
+      return `- ${e.name} (${e.title}): Output ${cur.output_quality}/5, Attendance ${cur.attendance}/5, Teamwork ${cur.teamwork}/5 (avg ${avg}${prevStr}) | "${cur.comment}"`;
+    });
+    return `Month: ${month} (${reviewedByEmployee.size}/${EMPLOYEES.length} reviewed)\n${lines.join('\n')}`;
+  }, [month, reviewedByEmployee, previousByEmployee]);
 
   const currentReview = reviewedByEmployee.get(employeeId) ?? null;
 
@@ -234,19 +311,20 @@ export default function ManagerView({ manager }: ManagerViewProps) {
 
     setSaving(true);
     setStatus(null);
-    const { error } = await supabase.from('reviews').upsert(
-      {
-        employee_id: selectedEmployee.id,
-        employee_name: selectedEmployee.name,
-        manager_name: manager.name,
-        review_month: month,
-        output_quality: scores.output_quality,
-        attendance: scores.attendance,
-        teamwork: scores.teamwork,
-        comment: comment.trim(),
-      },
-      { onConflict: 'employee_id,review_month' }
-    );
+    const payload = {
+      employee_id: selectedEmployee.id,
+      employee_name: selectedEmployee.name,
+      manager_name: manager.name,
+      review_month: month,
+      output_quality: scores.output_quality,
+      attendance: scores.attendance,
+      teamwork: scores.teamwork,
+      comment: comment.trim(),
+    };
+    // ponytail: update by PK id / insert instead of upsert onCompositeKey so saves work even if unique index wasn't applied in Supabase
+    const { error } = currentReview
+      ? await supabase.from('reviews').update(payload).eq('id', currentReview.id)
+      : await supabase.from('reviews').insert(payload);
 
     if (error) {
       setStatus({ type: 'err', text: `Save failed: ${error.message}` });
@@ -274,17 +352,27 @@ export default function ManagerView({ manager }: ManagerViewProps) {
             Manager Check-In Dashboard
           </h1>
           <p className="mt-0.5 text-sm text-slate-500">
-            {reviewedByEmployee.size} of {EMPLOYEES.length} employees reviewed for{' '}
-            {formatMonth(month, 'long')}
+            Monthly performance check-ins · {formatMonth(month, 'long')}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={handleTeamPulse}
+            onClick={() => {
+              if (pulse && pulse.month === month) {
+                setPulseOpen((o) => !o);
+              } else {
+                setPulseOpen(true);
+                handleTeamPulse();
+              }
+            }}
             disabled={pulseLoading || reviewedByEmployee.size === 0}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#E2E8F0] bg-white px-3 py-1.5 text-sm font-medium text-slate-700 transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-50"
+            className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm font-medium transition disabled:opacity-50 ${
+              pulseOpen
+                ? 'border-[#0F766E] bg-teal-50/70 text-[#0F766E]'
+                : 'border-[#E2E8F0] bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+            }`}
           >
             <svg
               className="h-4 w-4 text-[#0F766E]"
@@ -297,6 +385,30 @@ export default function ManagerView({ manager }: ManagerViewProps) {
             {pulseLoading ? 'Analyzing…' : 'Team Pulse'}
           </button>
 
+          <button
+            type="button"
+            onClick={() => setChatOpen((o) => !o)}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm font-medium transition ${
+              chatOpen
+                ? 'border-[#0F766E] bg-[#0F766E] text-white'
+                : 'border-[#E2E8F0] bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+            }`}
+          >
+            <svg
+              className={`h-4 w-4 ${chatOpen ? 'text-white' : 'text-[#0F766E]'}`}
+              viewBox="0 0 20 20"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <path
+                fillRule="evenodd"
+                d="M10 2c-4.418 0-8 3.134-8 7 0 1.88.85 3.588 2.238 4.844l-.657 2.628a.75.75 0 00.985.887l2.927-1.097A8.93 8.93 0 0010 16c4.418 0 8-3.134 8-7s-3.582-7-8-7z"
+                clipRule="evenodd"
+              />
+            </svg>
+            Ask about team
+          </button>
+
           <label className="flex items-center gap-2 text-sm text-slate-600">
             <span className="font-medium">Month</span>
             <input
@@ -306,6 +418,7 @@ export default function ManagerView({ manager }: ManagerViewProps) {
                 setMonth(e.target.value);
                 setPulse(null);
                 setPulseError(null);
+                setPulseOpen(false);
                 resetDraft();
               }}
               className="rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none"
@@ -314,58 +427,214 @@ export default function ManagerView({ manager }: ManagerViewProps) {
         </div>
       </div>
 
-      {pulseError && (
-        <p className="mt-4 rounded-md border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-800">
-          {pulseError}
-        </p>
+      {/* Team Pulse Slide-Over Drawer */}
+      {pulseOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div
+            className="fixed inset-0 bg-slate-900/20 backdrop-blur-[1px]"
+            onClick={() => setPulseOpen(false)}
+            aria-hidden="true"
+          />
+          <aside
+            role="dialog"
+            aria-label="Team Pulse"
+            className="relative z-10 flex h-full w-full max-w-md flex-col border-l border-[#E2E8F0] bg-white shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Team Pulse · {formatMonth(month, 'long')}
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Based on {reviewedByEmployee.size} check-in
+                  {reviewedByEmployee.size === 1 ? '' : 's'}
+                  {pulse && pulse.month === month ? ` · Generated ${pulse.generatedAt}` : ''}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleTeamPulse}
+                  disabled={pulseLoading || reviewedByEmployee.size === 0}
+                  className="rounded px-2 py-1 text-xs font-medium text-[#0F766E] hover:bg-teal-50 disabled:opacity-50"
+                >
+                  {pulseLoading ? 'Analyzing…' : 'Refresh'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPulseOpen(false)}
+                  aria-label="Close Team Pulse"
+                  className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  <svg className="h-4 w-4" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div className="scrollbar-thin flex-1 space-y-5 overflow-y-auto p-5">
+              {pulseLoading && (
+                <p className="text-sm text-slate-500">Analyzing team check-ins…</p>
+              )}
+              {pulseError && (
+                <p className="rounded-md border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-800">
+                  {pulseError}
+                </p>
+              )}
+              {!pulseLoading && pulse && pulse.month === month && (
+                <>
+                  <div className="rounded-lg border border-amber-200/70 bg-amber-50/40 p-4">
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-amber-700">
+                      Needs Attention
+                    </h3>
+                    <p className="mt-1.5 text-sm leading-[1.6] text-slate-700">
+                      {pulse.needsAttention}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-emerald-200/70 bg-emerald-50/40 p-4">
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">
+                      Standouts to Recognize
+                    </h3>
+                    <p className="mt-1.5 text-sm leading-[1.6] text-slate-700">{pulse.standouts}</p>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-4">
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      Team-Wide Pattern
+                    </h3>
+                    <p className="mt-1.5 text-sm leading-[1.6] text-slate-700">
+                      {pulse.teamPattern}
+                    </p>
+                  </div>
+                </>
+              )}
+            </div>
+          </aside>
+        </div>
       )}
 
-      {pulse && pulse.month === month && (
-        <section className="mt-6 rounded-lg border border-[#E2E8F0] bg-white p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-            <div>
-              <h2 className="text-sm font-medium text-slate-900">
-                Team Pulse · {formatMonth(month, 'long')}
-              </h2>
-              <p className="text-xs text-slate-400">
-                Based on {reviewedByEmployee.size} check-in{reviewedByEmployee.size === 1 ? '' : 's'}{' '}
-                · Generated {pulse.generatedAt}
-              </p>
+      {/* Manager KPI Overview Strip */}
+      <section className="mt-4 rounded-lg border border-[#E2E8F0] bg-white">
+        <div className="grid grid-cols-2 divide-y divide-slate-100 md:grid-cols-4 md:divide-x md:divide-y-0">
+          <div className="p-4">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Completion
+            </p>
+            <div className="mt-1.5 flex items-baseline gap-2">
+              <span className="tabular-nums text-2xl font-semibold tracking-tight text-slate-900">
+                {reviewedByEmployee.size}
+                <span className="text-sm font-normal text-slate-400">/{EMPLOYEES.length}</span>
+              </span>
+              <span className="rounded-full bg-teal-50 px-2 py-0.5 tabular-nums text-[11px] font-medium text-[#0F766E]">
+                {progressPct}%
+              </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setPulse(null)}
-              aria-label="Close Team Pulse"
-              className="rounded px-2 py-1 text-xs text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-            >
-              Dismiss
-            </button>
-          </div>
-          <div className="mt-4 grid grid-cols-1 gap-5 md:grid-cols-3">
-            <div>
-              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-amber-700">
-                Needs Attention
-              </h3>
-              <p className="mt-1.5 text-sm leading-[1.6] text-slate-700">{pulse.needsAttention}</p>
-            </div>
-            <div>
-              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">
-                Standouts to Recognize
-              </h3>
-              <p className="mt-1.5 text-sm leading-[1.6] text-slate-700">{pulse.standouts}</p>
-            </div>
-            <div>
-              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                Team-Wide Pattern
-              </h3>
-              <p className="mt-1.5 text-sm leading-[1.6] text-slate-700">{pulse.teamPattern}</p>
+            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+              <div
+                className="h-full rounded-full bg-[#0F766E] transition-all"
+                style={{ width: `${progressPct}%` }}
+              />
             </div>
           </div>
-        </section>
-      )}
+
+          <div className="p-4">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Team Average
+            </p>
+            <div className="mt-1.5 flex items-baseline gap-2">
+              <span className="tabular-nums text-2xl font-semibold tracking-tight text-slate-900">
+                {dashboard.teamAvg !== null ? dashboard.teamAvg.toFixed(1) : '—'}
+                {dashboard.teamAvg !== null && (
+                  <span className="text-sm font-normal text-slate-400">/5</span>
+                )}
+              </span>
+              {dashboard.teamDelta !== null && (
+                <span
+                  className={`rounded-full px-2 py-0.5 tabular-nums text-[11px] font-medium ${
+                    dashboard.teamDelta > 0
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : dashboard.teamDelta < 0
+                        ? 'bg-amber-50 text-amber-700'
+                        : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {dashboard.teamDelta > 0
+                    ? `+${dashboard.teamDelta.toFixed(1)}`
+                    : dashboard.teamDelta.toFixed(1)}{' '}
+                  MoM
+                </span>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setRosterFilter((f) => (f === 'flagged' ? 'all' : 'flagged'))}
+            className={`p-4 text-left transition hover:bg-slate-50/80 ${
+              rosterFilter === 'flagged' ? 'bg-amber-50/50' : ''
+            }`}
+          >
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Needs Attention
+            </p>
+            <div className="mt-1.5 flex items-baseline gap-2">
+              <span
+                className={`tabular-nums text-2xl font-semibold tracking-tight ${
+                  dashboard.flaggedIds.size > 0 ? 'text-amber-700' : 'text-slate-900'
+                }`}
+              >
+                {dashboard.flaggedIds.size}
+              </span>
+              <span className="text-xs text-slate-500">
+                {rosterFilter === 'flagged' ? 'Filtering roster' : 'Click to filter'}
+              </span>
+            </div>
+          </button>
+
+          <div className="p-4">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Top Performer
+            </p>
+            {dashboard.topPerformer ? (
+              <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                <span className="truncate text-sm font-semibold text-slate-900">
+                  {dashboard.topPerformer.name}
+                </span>
+                <span className="shrink-0 rounded-full bg-emerald-50 px-2 py-0.5 tabular-nums text-[11px] font-medium text-emerald-700">
+                  {dashboard.topPerformer.avg.toFixed(1)}/5
+                </span>
+              </div>
+            ) : (
+              <p className="mt-2 text-xs text-slate-400">No reviews yet</p>
+            )}
+          </div>
+        </div>
+
+        {reviewedByEmployee.size > 0 && (
+          <div className="grid grid-cols-1 divide-y divide-slate-100 border-t border-slate-100 bg-slate-50/50 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+            {dashboard.dimAvgs.map((d) => (
+              <div key={d.key} className="px-4 py-2.5">
+                <div className="mb-1.5 flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-600">{d.label}</span>
+                  <span className="tabular-nums font-semibold text-slate-800">
+                    {d.avg.toFixed(1)}
+                    <span className="font-normal text-slate-400">/5</span>
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className="h-full rounded-full bg-[#0F766E] transition-all"
+                    style={{ width: `${(d.avg / 5) * 100}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* 2-column master-detail workspace */}
-      <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-[300px_1fr]">
+      <div className="mt-4 grid grid-cols-1 gap-6 lg:grid-cols-[300px_1fr]">
         {/* Left rail: 20-employee roster */}
         <aside className="flex flex-col rounded-lg border border-[#E2E8F0] bg-white">
           <div className="border-b border-slate-100 p-3">
@@ -376,15 +645,27 @@ export default function ManagerView({ manager }: ManagerViewProps) {
               placeholder="Filter team members..."
               className="w-full rounded-md border border-[#E2E8F0] bg-[#F8F8F7] px-2.5 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F766E] focus:bg-white focus:outline-none"
             />
-            <div className="mt-3 flex items-center justify-between text-xs text-slate-500">
-              <span>{reviewedByEmployee.size} of {EMPLOYEES.length} completed</span>
-              <span className="tabular-nums font-medium text-slate-700">{progressPct}%</span>
-            </div>
-            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
-              <div
-                className="h-full rounded-full bg-[#0F766E] transition-all"
-                style={{ width: `${progressPct}%` }}
-              />
+            <div className="mt-2.5 flex gap-1">
+              {(
+                [
+                  { id: 'all', label: `All (${EMPLOYEES.length})` },
+                  { id: 'pending', label: `Pending (${EMPLOYEES.length - reviewedByEmployee.size})` },
+                  { id: 'flagged', label: `Flagged (${dashboard.flaggedIds.size})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setRosterFilter(tab.id)}
+                  className={`flex-1 rounded px-2 py-1 text-[11px] font-medium transition ${
+                    rosterFilter === tab.id
+                      ? 'bg-[#0F766E] text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -431,18 +712,38 @@ export default function ManagerView({ manager }: ManagerViewProps) {
                         </div>
                       </div>
                       {done ? (
-                        <svg
-                          className="h-4 w-4 shrink-0 text-emerald-600"
-                          viewBox="0 0 20 20"
-                          fill="currentColor"
-                          aria-label="Reviewed"
-                        >
-                          <path
-                            fillRule="evenodd"
-                            d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.857-9.809a.75.75 0 00-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 10-1.06 1.061l2.5 2.5a.75.75 0 001.137-.089l4-5.5z"
-                            clipRule="evenodd"
-                          />
-                        </svg>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {(() => {
+                            const r = reviewedByEmployee.get(emp.id)!;
+                            const avg = (r.output_quality + r.attendance + r.teamwork) / 3;
+                            const flagged = dashboard.flaggedIds.has(emp.id);
+                            return (
+                              <span
+                                className={`rounded px-1.5 py-0.5 tabular-nums text-[11px] font-medium ${
+                                  flagged
+                                    ? 'bg-amber-50 text-amber-700'
+                                    : avg >= 4
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {avg.toFixed(1)}
+                              </span>
+                            );
+                          })()}
+                          <svg
+                            className="h-4 w-4 text-emerald-600"
+                            viewBox="0 0 20 20"
+                            fill="currentColor"
+                            aria-label="Reviewed"
+                          >
+                            <path
+                              fillRule="evenodd"
+                              d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.857-9.809a.75.75 0 00-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 10-1.06 1.061l2.5 2.5a.75.75 0 001.137-.089l4-5.5z"
+                              clipRule="evenodd"
+                            />
+                          </svg>
+                        </div>
                       ) : (
                         <span
                           className="h-2 w-2 shrink-0 rounded-full bg-slate-300"
@@ -484,13 +785,18 @@ export default function ManagerView({ manager }: ManagerViewProps) {
             </span>
           </div>
 
-          {previousReview && (
+          {previousReview ? (
             <div className="mt-4 border-l-2 border-slate-300 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-600">
               <span className="font-semibold text-slate-800">
                 Last check-in ({formatMonth(previousReview.review_month, 'short')}):
               </span>{' '}
               Output {previousReview.output_quality}/5 · Attendance {previousReview.attendance}/5 ·
               Teamwork {previousReview.teamwork}/5 — &ldquo;{previousReview.comment}&rdquo;
+            </div>
+          ) : (
+            <div className="mt-4 border-l-2 border-slate-200 bg-slate-50/70 px-3.5 py-2 text-xs text-slate-500">
+              <span className="font-medium text-slate-700">Last check-in:</span> No prior month on
+              record (first check-in).
             </div>
           )}
 
@@ -509,19 +815,24 @@ export default function ManagerView({ manager }: ManagerViewProps) {
                           {val}
                           <span className="text-xs font-normal text-slate-400">/5</span>
                         </span>
-                        {delta !== null && (
-                          <span
-                            className={`tabular-nums text-[11px] font-medium ${
-                              delta > 0
-                                ? 'text-emerald-700'
-                                : delta < 0
-                                  ? 'text-amber-700'
-                                  : 'text-slate-400'
-                            }`}
-                          >
-                            {delta > 0 ? `↑ ${delta}` : delta < 0 ? `↓ ${Math.abs(delta)}` : '—'}
-                          </span>
-                        )}
+                        <span
+                          title={delta === null ? 'No prior check-in to compare' : undefined}
+                          className={`tabular-nums text-[11px] font-medium ${
+                            delta !== null && delta > 0
+                              ? 'text-emerald-700'
+                              : delta !== null && delta < 0
+                                ? 'text-amber-700'
+                                : 'text-slate-400'
+                          }`}
+                        >
+                          {delta === null
+                            ? '—'
+                            : delta > 0
+                              ? `↑ ${delta}`
+                              : delta < 0
+                                ? `↓ ${Math.abs(delta)}`
+                                : '—'}
+                        </span>
                       </div>
                       <div className="mx-auto mt-2 flex max-w-[100px] gap-1" aria-hidden="true">
                         {[1, 2, 3, 4, 5].map((seg) => (
@@ -704,6 +1015,15 @@ export default function ManagerView({ manager }: ManagerViewProps) {
           )}
         </section>
       </div>
+
+      <ChatWidget
+        role="manager"
+        userName={manager.name}
+        month={month}
+        context={chatContext}
+        open={chatOpen}
+        onOpenChange={setChatOpen}
+      />
     </div>
   );
 }

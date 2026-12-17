@@ -45,7 +45,7 @@ export default function Home() {
       }`}
     >
       {hydrated && user && (
-        <header className="border-b border-[#E5E7EB] bg-white">
+        <header className="sticky top-0 z-30 border-b border-[#E5E7EB] bg-white/90 backdrop-blur">
           <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6">
             <div className="flex items-center gap-2.5">
               <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-[#0F766E] text-xs font-semibold text-white">

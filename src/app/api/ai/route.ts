@@ -106,6 +106,30 @@ function buildPrompt(body: Record<string, unknown>): string | null {
     ].join('\n');
   }
 
+  if (body.mode === 'chat') {
+    const role = body.role === 'manager' ? 'manager' : 'employee';
+    const userName = String(body.userName || '').trim();
+    const month = String(body.month || '').trim();
+    const context = String(body.context || '').trim();
+    const messages = body.messages as Array<{ role?: string; text?: string }> | undefined;
+    if (!Array.isArray(messages) || messages.length === 0) return null;
+
+    const transcript = messages
+      .slice(-8)
+      .map((m) => `${m.role === 'assistant' ? 'Assistant' : 'User'}: ${String(m.text || '').trim()}`)
+      .join('\n');
+
+    return [
+      `You are Crystal Assistant, a concise HR & performance check-in assistant for Crystal Group (cold-chain logistics).`,
+      `Current user: ${userName || 'Team Member'} (${role})${month ? `, viewing month ${month}` : ''}.`,
+      context
+        ? `Grounded check-in data (use ONLY this data when citing scores or people):\n${context}`
+        : 'No check-in records are loaded yet.',
+      `Conversation:\n${transcript}`,
+      `Reply to the latest User message in 2-5 concise, plain-text sentences (no markdown **asterisks**). If asked about data not present above, say so clearly.`,
+    ].join('\n\n');
+  }
+
   return null;
 }
 
@@ -189,7 +213,7 @@ export async function POST(req: NextRequest) {
   const isJsonMode = body.mode === 'digest' || body.mode === 'team_pulse';
   const generationConfig: Record<string, unknown> = {
     temperature: 0.3,
-    maxOutputTokens: isJsonMode ? 700 : 280,
+    maxOutputTokens: isJsonMode ? 700 : body.mode === 'chat' ? 450 : 280,
   };
   if (isJsonMode) {
     generationConfig.responseMimeType = 'application/json';
